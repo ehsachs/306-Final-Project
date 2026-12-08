@@ -97,7 +97,28 @@ state_lookup <- tibble(
 # IMPORTANT: Never call install.packages() or live BLS APIs inside app.R!
 #
 # 1a. Uncomment and load the CSVs you plan to use from `data/`:
-# --- YOUR CODE HERE (STEP 1a: Load CSVs from data/) --------------------------
+# --- YOUR CODE HERE (STEP 1a: Load CSVs from data/) 
+ts_raw <- read_csv("data/bls_timeseries.csv", show_col_types = FALSE)
+
+ts_wide <- ts_raw |>
+  mutate(date = as.Date(date)) |>
+  select(date, metric, value) |>
+  pivot_wider(names_from = metric, values_from = value) |>
+  complete(date = seq(min(date), max(date), by = "month")) |>
+  arrange(date)
+
+cpi_base_date <- ts_wide |> filter(!is.na(CPI_All_Items)) |> slice_max(date) |> pull(date)
+cpi_base      <- ts_wide |> filter(date == cpi_base_date) |> pull(CPI_All_Items)
+
+ts_wide <- ts_wide |>
+  mutate(
+    Real_Wage        = Avg_Hourly_Earnings_Private * (cpi_base / CPI_All_Items),
+    quits_to_layoffs = JOLTS_Quits_k / JOLTS_Layoffs_Discharges_k,
+    wage_yoy_pct     = 100 * (Avg_Hourly_Earnings_Private / lag(Avg_Hourly_Earnings_Private, 12) - 1),
+    cpi_yoy_pct      = 100 * (CPI_All_Items / lag(CPI_All_Items, 12) - 1),
+    cpi_mom_pct      = 100 * (CPI_All_Items / lag(CPI_All_Items, 1) - 1)
+  )
+
 # qcew_raw <- read_csv(
 #   "data/bls_qcew_county.csv",
 #   col_types = cols(area_fips = col_character(), industry_code = col_character(), .default = col_guess()),
@@ -145,7 +166,17 @@ filter_choices <- c("TODO: Load your data in STEP 1")
 # Pattern:
 #   my_test <- aov(your_outcome ~ your_group, data = your_clean_df)  # or t.test / chisq.test / cor.test
 #   my_test_summary <- broom::tidy(my_test)
-# --- YOUR CODE HERE (STEP 2: Statistical Hypothesis Test) --------------------
+# --- YOUR CODE HERE (STEP 2: Statistical Hypothesis Test)
+
+rw_pre  <- ts_wide |> filter(year(date) %in% 2015:2019, !is.na(Real_Wage)) |> pull(Real_Wage)
+rw_post <- ts_wide |> filter(year(date) %in% 2021:2025, !is.na(Real_Wage)) |> pull(Real_Wage)
+
+my_test         <- t.test(rw_post, rw_pre)
+my_test_summary <- broom::tidy(my_test)
+
+a_p_txt    <- if (my_test_summary$p.value < 0.001) "< 0.001" else sprintf("= %.3f", my_test_summary$p.value)
+a_decision <- if (my_test_summary$p.value < 0.05) "Reject H0" else "Fail to reject H0"
+a_diff     <- my_test_summary$estimate
 
 
 # --- END STEP 2 --------------------------------------------------------------
@@ -177,7 +208,23 @@ ui <- dashboardPage(
         class = "sidebar-filter-card",
         div(class = "sidebar-card-title", icon("sliders-h"), " Chart Filters"),
         selectInput("selected_industry", "Category / Sector Filter", choices = filter_choices),
-        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50)
+        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50),
+        sliderInput("a_date_range", "Time window (Chart 2)",
+                    min = min(ts_wide$date), max = max(ts_wide$date),
+                    value = c(as.Date("2019-01-01"), max(ts_wide$date)),
+                    timeFormat = "%b %Y"),
+        checkboxGroupInput("a_series", "Series to compare (Chart 2)",
+                           choices = c("Avg hourly earnings" = "Avg_Hourly_Earnings_Private",
+                                       "CPI Shelter"         = "CPI_Shelter",
+                                       "CPI Food"            = "CPI_Food",
+                                       "CPI Energy"          = "CPI_Energy",
+                                       "CPI All Items"       = "CPI_All_Items"),
+                           selected = c("Avg_Hourly_Earnings_Private", "CPI_Shelter", "CPI_Food", "CPI_Energy")),
+        selectInput("a_heat_metric", "Heatmap metric (Chart 3)",
+                    choices = c("Unemployment rate (%)"           = "Unemployment_Rate_Pct",
+                                "CPI month-over-month change (%)" = "cpi_mom_pct")),
+        sliderInput("a_year_range", "Years for JOLTS bars (Chart 4)",
+                     min = 2015, max = 2025, value = c(2018, 2025), step = 1, sep = "")
       )
     ),
 
@@ -497,27 +544,21 @@ ui <- dashboardPage(
         # Charts 2 & 3
         fluidRow(
           box(
-            title = "Chart 2: TODO (e.g., Indexed Line or Histogram + Density)",
-            status = "primary", solidHeader = TRUE, width = 6,
+            title = "Chart 2: Are paychecks keeping pace with prices? (Indexed line chart)",            status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_2", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 2.", style = "margin-top: 8px; color: #4a5568;")
-          ),
+            p(tags$b("Insight: "), textOutput("a_insight_2", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")          ),
           box(
-            title = "Chart 3: TODO (e.g., Calendar Heatmap or Faceted Small Multiples)",
-            status = "primary", solidHeader = TRUE, width = 6,
+            title = "Chart 3: Seasonality and shocks by month and year (Calendar heatmap)",            status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_3", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 3.", style = "margin-top: 8px; color: #4a5568;")
-          )
+            p(tags$b("Insight: "), textOutput("a_insight_3", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")          )
         ),
 
         # Charts 4 & 5
         fluidRow(
           box(
-            title = "Chart 4: TODO (e.g., Dumbbell Range Plot or Horizontal Bar Chart)",
-            status = "primary", solidHeader = TRUE, width = 6,
+            title = "Chart 4: Hires, quits and layoffs by year (Grouped bar chart)",            status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_4", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 4.", style = "margin-top: 8px; color: #4a5568;")
-          ),
+            p(tags$b("Insight: "), textOutput("a_insight_4", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")          ),
           box(
             title = "Chart 5: TODO (e.g., Scatter / Bubble Plot or State Density)",
             status = "primary", solidHeader = TRUE, width = 6,
@@ -548,7 +589,12 @@ ui <- dashboardPage(
           box(
             title = "Task 5A: Statistical Hypothesis Test (t.test, aov, chisq.test, or cor.test)",
             status = "warning", solidHeader = TRUE, width = 12,
-            p("TODO: State your H0 and H1 in plain English, show your test result, and explain what it means in everyday terms."),
+            tagList(
+              p(tags$b("H0 (null): "), "Average real hourly pay (in constant dollars) was the same in 2021-2025 as in 2015-2019."),
+              p(tags$b("H1 (alternative): "), "Average real hourly pay was different in 2021-2025 than in 2015-2019."),
+              p("Decision rule: reject H0 if p < 0.05. Caution: monthly values are not fully independent because pay trends over time, so treat the p-value as a rough guide.",
+                style = "color: #4a5568;")
+            ),
             tableOutput("hypothesis_test_table")
           )
         ),
@@ -679,20 +725,136 @@ server <- function(input, output, session) {
 
   # TODO: Replace each placeholder_plot(...) below with your real ggplot2 charts!
   output$chart_1 <- renderPlot({ placeholder_plot("TODO: Add Chart 1 (e.g., Violin + Boxplot + Weighted Mean)") }, res = 96)
-  output$chart_2 <- renderPlot({ placeholder_plot("TODO: Add Chart 2 (e.g., Indexed Line or Histogram + Density)") }, res = 96)
-  output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
-  output$chart_4 <- renderPlot({ placeholder_plot("TODO: Add Chart 4 (e.g., Dumbbell Range or Horizontal Bar Chart)") }, res = 96)
+  a_idx_data <- reactive({
+    req(input$a_series, input$a_date_range)
+    ts_wide |>
+      filter(date >= input$a_date_range[1], date <= input$a_date_range[2]) |>
+      select(date, all_of(input$a_series)) |>
+      pivot_longer(-date, names_to = "series", values_to = "value") |>
+      group_by(series) |>
+      arrange(date, .by_group = TRUE) |>
+      mutate(index = 100 * value / first(value[!is.na(value)])) |>
+      ungroup() |>
+      mutate(series_lbl = str_replace_all(series, "_", " "))
+  })
+  
+  output$chart_2 <- renderPlot({
+    d <- a_idx_data()
+    ggplot(d, aes(date, index, color = series_lbl)) +
+      geom_hline(yintercept = 100, linetype = "dashed", color = "grey60") +
+      geom_line(linewidth = 1, na.rm = TRUE) +
+      scale_x_date(date_labels = "%b %Y") +
+      labs(
+        title    = "Are paychecks keeping pace with prices?",
+        subtitle = paste0("Each series indexed to 100 in ", format(input$a_date_range[1], "%b %Y")),
+        x = NULL, y = "Index (start of window = 100)", color = NULL,
+        caption  = "Source: U.S. Bureau of Labor Statistics. Gap in lines = Oct 2025 (no data collected, federal funding lapse)."
+      ) +
+      theme_bls() +
+      theme(legend.position = "bottom")
+  }, res = 96)
+  output$a_insight_2 <- renderText({
+    d <- a_idx_data()
+    ends <- d |> group_by(series_lbl) |>
+      summarise(end = last(index[!is.na(index)]), .groups = "drop")
+    txt <- paste0(ends$series_lbl, " rose ", sprintf("%.1f", ends$end - 100), "%", collapse = "; ")
+    paste0("Over the selected window: ", txt, ". ",
+           "A line that finishes above the Avg Hourly Earnings line rose faster than paychecks, ",
+           "so that cost squeezed workers; a line below it rose more slowly than pay.")
+  })
+  a_heat_data <- reactive({
+    req(input$a_heat_metric)
+    ts_wide |>
+      transmute(year = year(date),
+                month = month(date, label = TRUE, abbr = TRUE),
+                value = .data[[input$a_heat_metric]])
+  })
+  
+  output$chart_3 <- renderPlot({
+    d <- a_heat_data()
+    lbl <- if (input$a_heat_metric == "Unemployment_Rate_Pct") "Unemployment rate (%)" else "CPI change from prior month (%)"
+    ggplot(d, aes(month, year, fill = value)) +
+      geom_tile(color = "white") +
+      geom_text(data = filter(d, is.na(value)), aes(month, year, label = "NA"),
+                inherit.aes = FALSE, size = 3, color = "grey30") +
+      scale_fill_viridis_c(na.value = "grey85", name = lbl) +
+      scale_y_continuous(breaks = sort(unique(d$year))) +
+      labs(title = paste0(lbl, " by month and year"),
+           subtitle = "Grey 'NA' cells = no data published (Oct 2025 funding lapse; later months may lag)",
+           x = NULL, y = NULL,
+           caption = "Source: U.S. Bureau of Labor Statistics") +
+      theme_bls() +
+      theme(legend.position = "bottom")
+  }, res = 96)
+  
+  output$a_insight_3 <- renderText({
+    d <- a_heat_data() |> filter(!is.na(value))
+    top <- d |> slice_max(value, n = 1, with_ties = FALSE)
+    low <- d |> slice_min(value, n = 1, with_ties = FALSE)
+    paste0("The highest value was ", sprintf("%.2f", top$value), " in ", top$month, " ", top$year,
+           " and the lowest was ", sprintf("%.2f", low$value), " in ", low$month, " ", low$year,
+           ". Bright colors show shocks, such as the 2020 pandemic spike or the 2021-2022 price surge. ",
+           "Grey NA cells are months BLS did not publish.")
+  })
+  a_jolts_data <- reactive({
+    req(input$a_year_range)
+    ts_wide |>
+      mutate(year = year(date)) |>
+      filter(year >= input$a_year_range[1], year <= input$a_year_range[2]) |>
+      select(year, JOLTS_Hires_k, JOLTS_Quits_k, JOLTS_Layoffs_Discharges_k) |>
+      pivot_longer(-year, names_to = "metric", values_to = "value") |>
+      group_by(year, metric) |>
+      summarise(avg_monthly_k = mean(value, na.rm = TRUE), .groups = "drop") |>
+      mutate(metric_lbl = recode(metric,
+                                 JOLTS_Hires_k = "Hires",
+                                 JOLTS_Quits_k = "Quits",
+                                 JOLTS_Layoffs_Discharges_k = "Layoffs & discharges"))
+  })
+  
+  output$chart_4 <- renderPlot({
+    d <- a_jolts_data()
+    ggplot(d, aes(factor(year), avg_monthly_k, fill = metric_lbl)) +
+      geom_col(position = "dodge") +
+      scale_y_continuous(labels = comma) +
+      labs(title = "Hiring, quitting and layoffs by year",
+           subtitle = "Average monthly level; partial years use the months available",
+           x = NULL, y = "Average per month (thousands of workers)", fill = NULL,
+           caption = "Source: U.S. Bureau of Labor Statistics (JOLTS)") +
+      theme_bls() +
+      theme(legend.position = "bottom")
+  }, res = 96)
+  
+  output$a_insight_4 <- renderText({
+    d <- a_jolts_data()
+    y <- max(d$year)
+    q <- d$avg_monthly_k[d$year == y & d$metric == "JOLTS_Quits_k"]
+    l <- d$avg_monthly_k[d$year == y & d$metric == "JOLTS_Layoffs_Discharges_k"]
+    paste0("In ", y, ", an average of ", comma(round(q)), " thousand workers quit each month versus ",
+           comma(round(l)), " thousand laid off, a quits-to-layoffs ratio of about ", sprintf("%.1f", q / l),
+           ". A ratio above 1 means workers leave jobs voluntarily faster than employers cut them, ",
+           "a sign of worker confidence and bargaining power.")
+  })  
   output$chart_5 <- renderPlot({ placeholder_plot("TODO: Add Chart 5 (e.g., Scatter / Bubble Plot or State Density)") }, res = 96)
   output$chart_6 <- renderPlot({ placeholder_plot("TODO: Add Chart 6 (e.g., Choropleth Map, Treemap, or Beeswarm Plot)") }, res = 96)
 
   # --- TAB 3A OUTPUT: STATISTICAL HYPOTHESIS TEST (Task 5A) ------------------
   output$hypothesis_test_table <- renderTable({
-    # TODO: Replace with your real t.test(), aov(), chisq.test(), or cor.test() results
+    s <- my_test_summary
     tibble(
-      Test = "TODO: Your Module 18 Test",
-      `H0 vs. H1` = "TODO: State H0 and H1 in plain English",
-      `Statistic & p-value` = "TODO",
-      `Plain-English Conclusion` = "TODO: Explain what the p-value means in everyday terms"
+      Test = paste0("Welch two-sample t-test on monthly Real_Wage (2021-2025 vs. 2015-2019); n = ",
+                    length(rw_post), " vs. ", length(rw_pre), " months"),
+      `H0 vs. H1` = "H0: mean real pay is equal in both periods. H1: mean real pay differs.",
+      `Statistic & p-value` = sprintf("t = %.2f, df = %.1f, p %s; 95%% CI of difference: [%.2f, %.2f]",
+                                      s$statistic, s$parameter, a_p_txt, s$conf.low, s$conf.high),
+      `Decision (alpha = 0.05)` = a_decision,
+      `Plain-English Conclusion` = paste0(
+        "After adjusting for inflation into ", format(cpi_base_date, "%b %Y"),
+        " dollars, average hourly pay in 2021-2025 was ",
+        dollar(abs(a_diff), accuracy = 0.01), " per hour ", ifelse(a_diff >= 0, "higher", "lower"),
+        " than in 2015-2019 (", dollar(mean(rw_post), accuracy = 0.01), " vs. ",
+        dollar(mean(rw_pre), accuracy = 0.01), "). ",
+        if (s$p.value < 0.05) paste0("That gap is too large to be explained by random chance (p ", a_p_txt, ").")
+        else paste0("That gap is small enough that it could be due to random chance (p ", a_p_txt, ")."))
     )
   }, striped = TRUE, width = "100%")
 
