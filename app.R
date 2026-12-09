@@ -39,6 +39,7 @@ library(tidyverse)
 library(lubridate)
 library(scales)
 library(broom)
+library(ggridges)
 
 # Shared colorblind-safe ggplot2 theme (feel free to customize)
 theme_bls <- function(base_size = 12) {
@@ -119,6 +120,38 @@ ts_wide <- ts_wide |>
     cpi_mom_pct      = 100 * (CPI_All_Items / lag(CPI_All_Items, 1) - 1)
   )
 
+# ----- PERSON A: audit + feature tables for Tab 1 (time series) ---------------
+a_na_rows <- ts_raw |> filter(is.na(value))
+
+a_audit <- tibble(
+  `Audit Check` = c(
+    "Time series: rows loaded (long format)",
+    "Time series: missing values",
+    "Time series: months covered",
+    "How the 2025-10-01 gap was handled"
+  ),
+  Result = c(
+    comma(nrow(ts_raw)),
+    paste0(nrow(a_na_rows), " missing rows (months: ",
+           paste(unique(format(a_na_rows$date, "%b %Y")), collapse = ", "), ")"),
+    paste0(format(min(ts_wide$date), "%b %Y"), " to ", format(max(ts_wide$date), "%b %Y"),
+           " (", nrow(ts_wide), " months)"),
+    "Kept the NA month so lag(x, 12) stays aligned; NAs dropped only after the YoY math; gap shown blank on charts"
+  )
+)
+
+a_features <- tibble(
+  Feature = c("Real_Wage", "quits_to_layoffs", "wage_yoy_pct", "cpi_yoy_pct", "cpi_mom_pct"),
+  Meaning = c(
+    "Average hourly earnings adjusted for inflation, in constant dollars of the latest CPI month",
+    "JOLTS quits divided by layoffs; above 1 means workers quit faster than they are laid off",
+    "Hourly earnings growth vs. the same month one year earlier (%)",
+    "Overall price (CPI) growth vs. the same month one year earlier (%)",
+    "Overall price (CPI) change vs. the previous month (%)"
+  )
+)
+# ----- END PERSON A tables -----------------------------------------------------
+
 # qcew_raw <- read_csv(
 #   "data/bls_qcew_county.csv",
 #   col_types = cols(area_fips = col_character(), industry_code = col_character(), .default = col_guess()),
@@ -153,8 +186,80 @@ ts_wide <- ts_wide |>
 
 # --- END STEP 1b -------------------------------------------------------------
 
-# TODO: Replace with real dropdown choices from your cleaned dataset (e.g., sort(unique(qcew_clean$industry_clean)))
-filter_choices <- c("TODO: Load your data in STEP 1")
+# ===== PERSON B: QCEW county cleaning, Task 3 table and lm() =================
+qcew_raw <- read_csv(
+  "data/bls_qcew_county.csv",
+  col_types = cols(area_fips = col_character(),
+                   industry_code = col_character(),
+                   .default = col_guess()),
+  show_col_types = FALSE
+)
+
+qcew_clean <- qcew_raw |>
+  filter(
+    !str_detect(area_fips, "(000|999)$"),
+    str_sub(area_fips, 1, 2) <= "56",
+    industry_label != "Total_All_Industries",
+    annual_avg_wkly_wage > 0,
+    annual_avg_estabs > 0,
+    annual_avg_emplvl > 0
+  ) |>
+  mutate(
+    state_fips = str_sub(area_fips, 1, 2),
+    industry_clean = str_replace_all(industry_label, "_", " "),
+    workers_per_estab = annual_avg_emplvl / annual_avg_estabs
+  ) |>
+  left_join(state_lookup, by = "state_fips")
+
+filter_choices <- sort(unique(qcew_clean$industry_clean))
+
+# Task 3: Weighted vs Unweighted Table
+wtd_table <- qcew_clean |>
+  group_by(industry_clean) |>
+  summarise(
+    n_counties        = n(),
+    unweighted_median = median(annual_avg_wkly_wage, na.rm = TRUE),
+    weighted_avg      = sum(total_annual_wages, na.rm = TRUE) /
+      (52 * sum(annual_avg_emplvl, na.rm = TRUE)),
+    gap_pct           = 100 * (weighted_avg / unweighted_median - 1),
+    .groups = "drop"
+  ) |>
+  arrange(desc(gap_pct))
+
+# Model building (runs once, outside any reactive)
+wage_lm     <- lm(annual_avg_wkly_wage ~ annual_avg_estabs +
+                    workers_per_estab + industry_clean,
+                  data = qcew_clean)
+wage_tidy   <- broom::tidy(wage_lm)
+wage_glance <- broom::glance(wage_lm)
+
+# Audit + feature rows for Tab 1 (QCEW)  [added during merge - Person B please review]
+b_audit <- tibble(
+  `Audit Check` = c(
+    "QCEW: county-industry rows loaded",
+    "QCEW: rows removed (000/999 county codes, territories, all-industries total, non-positive wage/establishments/employment)",
+    "QCEW: clean rows used",
+    "QCEW: coverage after cleaning"
+  ),
+  Result = c(
+    comma(nrow(qcew_raw)),
+    comma(nrow(qcew_raw) - nrow(qcew_clean)),
+    comma(nrow(qcew_clean)),
+    paste0(comma(n_distinct(qcew_clean$area_fips)), " counties, ",
+           n_distinct(qcew_clean$industry_clean), " industries")
+  )
+)
+
+b_features <- tibble(
+  Feature = c("workers_per_estab", "industry_clean", "weighted_avg", "gap_pct"),
+  Meaning = c(
+    "Average employees per business location (employment / establishments)",
+    "Readable industry label (underscores removed)",
+    "Employment-weighted average weekly wage = total annual wages / (52 x total employment); the typical worker",
+    "Gap (%) between the weighted average and the unweighted median county; how much pay is concentrated in big hubs"
+  )
+)
+# ===== END PERSON B top section ================================================
 
 # ==============================================================================
 # TODO (STEP 2): RUN YOUR STATISTICAL HYPOTHESIS TEST (Task 5A)
@@ -207,8 +312,15 @@ ui <- dashboardPage(
       div(
         class = "sidebar-filter-card",
         div(class = "sidebar-card-title", icon("sliders-h"), " Chart Filters"),
-        selectInput("selected_industry", "Category / Sector Filter", choices = filter_choices),
-        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50),
+        selectInput("b_industry", "Industries (Chart 1 violin)",
+                    choices = filter_choices, selected = filter_choices[1:3], multiple = TRUE),
+        selectInput("b_industry_scatter", "Industry (Chart 5 scatter)",
+                    choices = filter_choices, selected = filter_choices[1]),
+        sliderInput("b_min_emp", "Min county employment (Chart 5)",
+                    min = 0, max = 50000, value = 1000, step = 500),
+        selectInput("b_state", "States (Chart 6 ridgeline)",
+                    choices = sort(unique(qcew_clean$state_abbr)),
+                    selected = c("CA", "TX", "NY", "FL", "OH"), multiple = TRUE),
         sliderInput("a_date_range", "Time window (Chart 2)",
                     min = min(ts_wide$date), max = max(ts_wide$date),
                     value = c(as.Date("2019-01-01"), max(ts_wide$date)),
@@ -477,13 +589,15 @@ ui <- dashboardPage(
         fluidRow(
           box(
             width = 12, status = "primary",
-            h3("TODO: Your Project Title Here (BLS Labor Market Data Story)", style = "margin-top: 0; font-weight: 600;"),
-            p("TODO: Briefly state your Task 1 Focus Area (e.g., Wages/Inflation/Turnover, Industry Spotlight, Geographic Divide, or Career Earnings) and which 2+ BLS datasets you are analyzing.",
+            h3("Where Work Pays: Are Paychecks Keeping Up With Prices? (BLS Labor Market Data Story)", style = "margin-top: 0; font-weight: 600;"),
+            p("Focus area: Wages, Inflation & Job Turnover. We use two BLS datasets. The first is a monthly time series (2015-2025) of average hourly earnings, consumer prices (CPI), unemployment and JOLTS job openings, hires, quits and layoffs. The second is QCEW county-level wage data (2024 annual averages) for Retail Trade, Information/Tech/Media and Healthcare.",
               style = "color: #4a5568;"),
             tags$ol(
-              tags$li("TODO: Research Question 1..."),
-              tags$li("TODO: Research Question 2..."),
-              tags$li("TODO: Research Question 3...")
+              tags$li("Have private-sector hourly earnings kept pace with inflation (overall, shelter, food and energy prices) since 2015?"),
+              tags$li("Was real (inflation-adjusted) hourly pay significantly higher in 2021-2025 than in 2015-2019?"),
+              tags$li("How did job quits, hires and layoffs change over time, and did workers gain bargaining power?"),
+              tags$li("How does pay differ between the typical county and the typical worker across industries?"),
+              tags$li("Which county characteristics (number of businesses, workplace size, industry) predict weekly wages?")
             )
           )
         ),
@@ -500,13 +614,13 @@ ui <- dashboardPage(
           box(
             title = "Data Cleaning & Audit Summary (Task 2)",
             status = "warning", solidHeader = TRUE, width = 6,
-            p("TODO: Summarize how you handled missing values (e.g., 2025-10-01 NAs or OEWS suppression), non-county 000/999 rows, territories, and o_group filtering."),
+            p("Time series: October 2025 is missing (BLS did not publish several series during the federal funding lapse). We kept that month as a blank row so year-over-year calculations stay aligned. QCEW: we dropped state-total and unknown-county rows (codes ending in 000/999), territories, the all-industries total, and rows with non-positive wages, establishments or employment."),
             tableOutput("audit_table")
           ),
           box(
             title = "Engineered Features Summary (Task 2)",
             status = "success", solidHeader = TRUE, width = 6,
-            p("TODO: List the derived features you created (e.g., Real_Wage, workers_per_estab, spread_ratio, Metro Pay Premium)."),
+            p("Time series: real wage (inflation-adjusted pay), quits-to-layoffs ratio, and year-over-year and month-over-month changes. QCEW: workers per establishment, employment-weighted average wage, and the weighted-vs-unweighted gap."),
             tableOutput("features_table")
           )
         )
@@ -529,10 +643,10 @@ ui <- dashboardPage(
         # Chart 1 + Task 3 Summary Table
         fluidRow(
           box(
-            title = "Chart 1 (Task 3 - Weighted vs. Unweighted): e.g., Violin + Boxplot + Weighted Mean",
+            title = "Chart 1 (Task 3): County weekly wages by industry (Violin + boxplot)",
             status = "primary", solidHeader = TRUE, width = 7,
             plotOutput("chart_1", height = 340),
-            p(tags$b("Insight: "), "TODO: Explain what Chart 1 reveals and note your BLS US000 verification check.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "), textOutput("b_insight_1", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
             title = "Task 3 Summary Table (Typical County vs. Typical Worker)",
@@ -560,20 +674,20 @@ ui <- dashboardPage(
             plotOutput("chart_4", height = 330),
             p(tags$b("Insight: "), textOutput("a_insight_4", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")          ),
           box(
-            title = "Chart 5: TODO (e.g., Scatter / Bubble Plot or State Density)",
+            title = "Chart 5: Businesses vs. weekly wage by county (Scatter / bubble)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_5", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 5.", style = "margin-top: 8px; color: #4a5568;")
+            plotOutput("chart_5", height = 420),
+            p(tags$b("Insight: "), textOutput("b_insight_5", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")
           )
         ),
 
         # Chart 6
         fluidRow(
           box(
-            title = "Chart 6: TODO (e.g., Choropleth Map, Treemap, or Beeswarm Plot)",
+            title = "Chart 6: Wage distributions across states (Ridgeline)",
             status = "primary", solidHeader = TRUE, width = 12,
             plotOutput("chart_6", height = 340),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 6.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "), textOutput("b_insight_6", inline = TRUE), style = "margin-top: 8px; color: #4a5568;")
           )
         )
       ),
@@ -668,63 +782,65 @@ server <- function(input, output, session) {
 
   # --- TAB 1 OUTPUTS (Overview & Data Audit) ---------------------------------
   output$kpi_overview_1 <- renderValueBox({
-    # TODO: Replace with a real dataset count (e.g., comma(nrow(qcew_clean)))
-    valueBox("TODO", "Dataset 1 Clean Rows", color = "light-blue", width = NULL)
+    valueBox(comma(nrow(ts_wide)), "Months of Time-Series Data", color = "light-blue", width = NULL)
   })
-  output$kpi_overview_2 <- renderValueBox({
-    # TODO: Replace with a second dataset count (e.g., comma(nrow(ts_wide)))
-    valueBox("TODO", "Dataset 2 Clean Rows", color = "teal", width = NULL)
+  output$kpi_overview_2 <- renderValueBox({   # added during merge - Person B please review
+    valueBox(comma(nrow(qcew_clean)), "Clean County-Industry Rows (QCEW)", color = "teal", width = NULL)
   })
   output$kpi_overview_3 <- renderValueBox({
-    # TODO: Replace with a third high-level KPI (e.g., number of industries, metros, or years)
-    valueBox("TODO", "Groups / Time Span", color = "purple", width = NULL)
+    valueBox(dollar(last(na.omit(ts_wide$Real_Wage)), accuracy = 0.01),
+             paste0("Latest Real Hourly Wage (", format(cpi_base_date, "%b %Y"), " $)"),
+             color = "purple", width = NULL)
   })
 
-  output$audit_table <- renderTable({
-    # TODO (Task 2): Build a summary tibble of your real audit counts (raw vs. dropped vs. clean)
-    tibble(
-      `Audit Check` = c("TODO: Missing values / 2025-10-01 NAs", "TODO: Non-county / territory / o_group filter"),
-      Result        = c("Add your counts here", "Add your counts here")
-    )
-  }, striped = TRUE, width = "100%")
-
-  output$features_table <- renderTable({
-    # TODO (Task 2): List the derived features you engineered and what each measures
-    tibble(
-      Feature = c("TODO: Feature 1", "TODO: Feature 2"),
-      Meaning = c("Explain what Feature 1 measures", "Explain what Feature 2 measures")
-    )
-  }, striped = TRUE, width = "100%")
+  output$audit_table    <- renderTable({ bind_rows(a_audit, b_audit) }, striped = TRUE, width = "100%")
+  output$features_table <- renderTable({ bind_rows(a_features, b_features) }, striped = TRUE, width = "100%")
 
   # --- TAB 2 OUTPUTS (Interactive Explorer, Task 3 & 6+ Charts) --------------
-  # TODO: Create a reactive() that filters your cleaned dataset using input$selected_industry / input$min_emp
-  # filtered_data <- reactive({ ... })
 
+  # Task 3 KPI cards: follow the industries selected in the sidebar (Chart 1)
+  b_sel <- reactive({
+    req(input$b_industry)
+    qcew_clean |> filter(industry_clean %in% input$b_industry)
+  })
+  
   output$kpi_total_emp <- renderValueBox({
-    # TODO: Compute a dynamic summary KPI from your reactive filtered dataset
-    valueBox("TODO", "Active Selection KPI 1", color = "light-blue", width = NULL)
+    valueBox(comma(sum(b_sel()$annual_avg_emplvl)),
+             "Total Jobs (selected industries)", color = "light-blue", width = NULL)
   })
   output$kpi_weighted_avg <- renderValueBox({
-    # TODO (Task 3): Compute your weighted average here (e.g., employment-weighted wage or workplace size)
-    valueBox("TODO", "Weighted Average (Task 3)", color = "teal", width = NULL)
+    d <- b_sel()
+    valueBox(dollar(sum(d$total_annual_wages) / (52 * sum(d$annual_avg_emplvl)), accuracy = 1),
+             "Typical WORKER: employment-weighted avg weekly wage", color = "teal", width = NULL)
   })
   output$kpi_unweighted_med <- renderValueBox({
-    # TODO (Task 3): Compute your unweighted geographic median here
-    valueBox("TODO", "Unweighted Median (Task 3)", color = "purple", width = NULL)
+    valueBox(dollar(median(b_sel()$annual_avg_wkly_wage), accuracy = 1),
+             "Typical COUNTY: unweighted median weekly wage", color = "purple", width = NULL)
   })
 
+  # --- PERSON B: Task 3 table and Chart 1 --------------------------------------
   output$task3_table <- renderTable({
-    # TODO (Task 3): Group by industry/category and compute unweighted median, weighted average, and % gap
-    tibble(
-      Group = "TODO: Group by industry or category",
-      `Unweighted Median` = "TODO",
-      `Weighted Average`  = "TODO",
-      `Gap (%)`           = "TODO"
-    )
+    wtd_table |>
+      mutate(across(c(unweighted_median, weighted_avg), ~ scales::dollar(.x, accuracy = 1)),
+             gap_pct = paste0(round(gap_pct, 1), "%"))
   }, striped = TRUE, width = "100%")
 
-  # TODO: Replace each placeholder_plot(...) below with your real ggplot2 charts!
-  output$chart_1 <- renderPlot({ placeholder_plot("TODO: Add Chart 1 (e.g., Violin + Boxplot + Weighted Mean)") }, res = 96)
+  output$chart_1 <- renderPlot({
+    req(input$b_industry)
+    qcew_clean |>
+      filter(industry_clean %in% input$b_industry) |>
+      ggplot(aes(x = industry_clean, y = annual_avg_wkly_wage, fill = industry_clean)) +
+      geom_violin(alpha = 0.6) +
+      geom_boxplot(width = 0.12, alpha = 0.4) +
+      scale_x_discrete(labels = scales::label_wrap(14)) +
+      scale_y_log10(labels = scales::dollar_format(accuracy = 1)) +
+      labs(title = "County weekly wages by industry",
+           subtitle = "Each county counts once; log scale; box = median, middle 50%",
+           x = NULL, y = "Average weekly wage (US$, log scale)",
+           caption = "Source: U.S. Bureau of Labor Statistics (QCEW, 2024 annual averages)") +
+      theme_bls() + theme(legend.position = "none")
+  }, res = 96)
+
   a_idx_data <- reactive({
     req(input$a_series, input$a_date_range)
     ts_wide |>
@@ -834,8 +950,86 @@ server <- function(input, output, session) {
            ". A ratio above 1 means workers leave jobs voluntarily faster than employers cut them, ",
            "a sign of worker confidence and bargaining power.")
   })  
-  output$chart_5 <- renderPlot({ placeholder_plot("TODO: Add Chart 5 (e.g., Scatter / Bubble Plot or State Density)") }, res = 96)
-  output$chart_6 <- renderPlot({ placeholder_plot("TODO: Add Chart 6 (e.g., Choropleth Map, Treemap, or Beeswarm Plot)") }, res = 96)
+  # --- PERSON B: Charts 5 and 6 --------------------------------------------------
+  output$chart_5 <- renderPlot({
+    req(input$b_industry_scatter)
+    qcew_clean |>
+      filter(industry_clean == input$b_industry_scatter, annual_avg_emplvl >= input$b_min_emp) |>
+      ggplot(aes(x = annual_avg_estabs, y = annual_avg_wkly_wage, color = region, size = annual_avg_emplvl)) +
+      geom_point(alpha = 0.5) +
+      scale_x_log10(labels = scales::comma) +
+      scale_y_log10(labels = scales::dollar_format(accuracy = 1)) +
+      scale_size_continuous(labels = scales::comma, name = "Employment", range = c(1, 6)) +
+      labs(title = "Do more businesses mean higher pay?",
+           subtitle = "Each dot is a county; size = employment; log scales",
+           x = "Business locations (log scale)",
+           y = "Weekly wage (US$, log scale)", color = "Region",
+           caption = "Source: U.S. Bureau of Labor Statistics (QCEW, 2024 annual averages)") +
+      theme_bls() +
+      theme(legend.position = "bottom", legend.box = "vertical", legend.title = element_text(size = 9), legend.text = element_text(size = 8))
+  }, res = 96)
+
+  output$chart_6 <- renderPlot({
+    req(input$b_state)
+    qcew_clean |>
+      filter(state_abbr %in% input$b_state) |>
+      ggplot(aes(x = annual_avg_wkly_wage, y = state_abbr, fill = state_abbr)) +
+      ggridges::geom_density_ridges(alpha = 0.7, scale = 1.2) +
+      scale_x_log10(labels = scales::dollar_format(accuracy = 1)) +
+      labs(title = "How do county wages differ across states?",
+           subtitle = "Each ridge shows how county weekly wages are spread out within a state; log scale",
+           x = "Average weekly wage (US$, log scale)", y = NULL,
+           caption = "Source: U.S. Bureau of Labor Statistics (QCEW, 2024 annual averages)") +
+      theme_bls() + theme(legend.position = "none")
+  }, res = 96)
+
+  
+    # --- Insights for Charts 1, 5 and 6 (built from the data) --------------------
+  output$b_insight_1 <- renderText({
+    d  <- b_sel()
+    by <- d |>
+      group_by(industry_clean) |>
+      summarise(med = median(annual_avg_wkly_wage),
+                wtd = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)),
+                .groups = "drop") |>
+      mutate(gap = 100 * (wtd / med - 1))
+    top <- by |> slice_max(gap, n = 1, with_ties = FALSE)
+    paste0("Each violin shows how county wages are spread out within an industry; a long upper tail means a few very high-paying counties. ",
+           "The largest gap between the typical worker and the typical county is in ", top$industry_clean,
+           ": the employment-weighted average is ", dollar(top$wtd, accuracy = 1), " a week versus a median county of ",
+           dollar(top$med, accuracy = 1), " (", sprintf("%+.0f", top$gap), "%). ",
+           "A positive gap means jobs are concentrated in larger, higher-paying counties.")
+  })
+  
+  output$b_insight_5 <- renderText({
+    req(input$b_industry_scatter)
+    d <- qcew_clean |>
+      filter(industry_clean == input$b_industry_scatter, annual_avg_emplvl >= input$b_min_emp)
+    req(nrow(d) > 2)
+    r <- cor(log(d$annual_avg_estabs), log(d$annual_avg_wkly_wage))
+    strength <- if (abs(r) >= 0.5) "fairly strong" else if (abs(r) >= 0.3) "moderate" else "weak"
+    dir <- if (r >= 0) "counties with more businesses tend to pay more" else "counties with more businesses tend to pay less"
+    paste0("For ", input$b_industry_scatter, " (", comma(nrow(d)), " counties with at least ", comma(input$b_min_emp),
+           " jobs), the correlation between the number of businesses and the weekly wage, both on a log scale, is ",
+           sprintf("%.2f", r), ". That is a ", strength, " ", ifelse(r >= 0, "positive", "negative"),
+           " relationship: ", dir, ". Correlation is not causation, because larger counties differ in many other ways.")
+  })
+  
+  output$b_insight_6 <- renderText({
+    req(input$b_state)
+    m <- qcew_clean |>
+      filter(state_abbr %in% input$b_state) |>
+      group_by(state_abbr) |>
+      summarise(med = median(annual_avg_wkly_wage), .groups = "drop")
+    hi <- m |> slice_max(med, n = 1, with_ties = FALSE)
+    lo <- m |> slice_min(med, n = 1, with_ties = FALSE)
+    paste0(if (nrow(m) > 1)
+      paste0("Among the selected states, the typical county pays the most in ", hi$state_abbr,
+             " (median ", dollar(hi$med, accuracy = 1), " a week) and the least in ", lo$state_abbr,
+             " (", dollar(lo$med, accuracy = 1), "). ")
+      else paste0("In ", hi$state_abbr, " the typical county pays a median of ", dollar(hi$med, accuracy = 1), " a week. "),
+      "Ridges with two humps likely reflect that all three industries are pooled together, mixing lower-paying retail counties with higher-paying tech and healthcare counties.")
+  })
 
   # --- TAB 3A OUTPUT: STATISTICAL HYPOTHESIS TEST (Task 5A) ------------------
   output$hypothesis_test_table <- renderTable({
@@ -875,24 +1069,58 @@ server <- function(input, output, session) {
 
   # --- END STEP 7 -------------------------------------------------------------
 
-  output$kpi_r2    <- renderValueBox({ valueBox("TODO", "Adjusted R² (from broom::glance)", color = "light-blue", width = NULL) })
-  output$kpi_n     <- renderValueBox({ valueBox("TODO", "Model Sample Size (N)", color = "teal", width = NULL) })
-  output$kpi_fstat <- renderValueBox({ valueBox("TODO", "F-Statistic & p-value", color = "green", width = NULL) })
+  # --- PERSON B: model outputs (lm fitted once at the top of the file) ---------
+  output$kpi_r2    <- renderValueBox({ valueBox(sprintf("%.3f", wage_glance$adj.r.squared), "Adjusted R²", color = "light-blue", width = NULL) })
+  output$kpi_n     <- renderValueBox({ valueBox(comma(wage_glance$nobs), "Sample Size (N)", color = "teal", width = NULL) })
+  output$kpi_fstat <- renderValueBox({ valueBox(sprintf("F = %.1f", wage_glance$statistic), "F-Statistic", color = "green", width = NULL) })
 
-  output$lm_coef_table <- renderTable({
-    # TODO: Return broom::tidy(my_lm) with plain-English slope interpretations
-    tibble(Term = "TODO", Estimate = "-", `p-value` = "-", `Plain-English Meaning` = "Run broom::tidy(my_lm) here")
-  }, striped = TRUE, width = "100%")
+  pred_ci <- reactive({
+    req(input$pred_industry, input$pred_estabs, input$pred_wpe)
+    predict(wage_lm,
+            newdata = tibble(
+              annual_avg_estabs = input$pred_estabs,
+              workers_per_estab = input$pred_wpe,
+              industry_clean    = input$pred_industry
+            ),
+            interval = "confidence")
+  })
 
   output$pred_table <- renderTable({
-    # TODO: Build a 1-row newdata tibble from input$pred_* and call predict(my_lm, newdata, interval = "confidence")
-    tibble(Metric = c("Predicted Wage", "95% Confidence Interval", "Benchmark Comparison"),
-           Value  = c("TODO: call predict(my_lm, newdata)", "TODO", "TODO"))
-  }, striped = TRUE, width = "100%")
+    ci <- pred_ci()
+    tibble(Metric = c("Predicted", "Lower 95%", "Upper 95%"),
+           Value = scales::dollar(ci[1, c("fit", "lwr", "upr")], accuracy = 1))
+  })
 
-  output$pred_plot     <- renderPlot({ placeholder_plot("TODO: Plot industry distribution with vertical line at predicted wage") }, res = 96)
-  output$lm_trend_plot <- renderPlot({ placeholder_plot("TODO: Add scatter + geom_smooth(method = 'lm')") }, res = 96)
-  output$lm_resid_plot <- renderPlot({ placeholder_plot("TODO: Add Residuals vs. Fitted diagnostic plot (broom::augment)") }, res = 96)
+  output$pred_plot <- renderPlot({
+    ci <- pred_ci()
+    qcew_clean |>
+      filter(industry_clean == input$pred_industry) |>
+      ggplot(aes(x = annual_avg_wkly_wage)) +
+      geom_histogram(bins = 40, fill = "#93c5fd", color = "white") +
+      geom_vline(xintercept = ci[1, "fit"], color = "red", linewidth = 1.1) +
+      labs(title = paste("Prediction for", input$pred_industry), x = "Wage", y = "Count") +
+      theme_minimal()
+  }, res = 96)
+
+  output$lm_coef_table <- renderTable({
+    wage_tidy |> select(Term = term, Estimate = estimate, `p value` = p.value) |>
+      mutate(across(c(Estimate, `p value`), ~ signif(.x, 3)))
+  })
+
+  output$lm_trend_plot <- renderPlot({
+    qcew_clean |>
+      ggplot(aes(x = annual_avg_estabs, y = annual_avg_wkly_wage)) +
+      geom_point(alpha = 0.1) +
+      geom_smooth(method = "lm", color = "red") +
+      scale_x_log10() + scale_y_log10() + theme_minimal()
+  }, res = 96)
+
+  output$lm_resid_plot <- renderPlot({
+    tibble(fitted = fitted(wage_lm), resid = residuals(wage_lm)) |>
+      ggplot(aes(x = fitted, y = resid)) +
+      geom_point(alpha = 0.1) +
+      geom_hline(yintercept = 0, color = "red") + theme_minimal()
+  }, res = 96)
 }
 
 # ==============================================================================
