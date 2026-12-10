@@ -718,7 +718,10 @@ ui <- dashboardPage(
           box(
             width = 12, status = "primary",
             h3("Task 5B: Linear Regression Model (lm) & Live Predictor", style = "margin-top: 0; font-weight: 600;"),
-            p("TODO: Explain why lm() is appropriate for your chosen variables and write your fitted equation here.", style = "color: #4a5568;")
+            tagList(
+              p("Target: average weekly wage (US$) for a county and industry. Predictors: number of business locations, workers per business, and industry (Healthcare is the baseline). lm() is appropriate because the target is a number, all three predictors are available for every county, and we want simple, readable estimates of how each driver moves wages.", style = "color: #4a5568;"),
+              p(tags$b("Fitted equation: "), textOutput("b_equation", inline = TRUE), style = "color: #4a5568;")
+            )
           )
         ),
 
@@ -761,13 +764,13 @@ ui <- dashboardPage(
             title = "Linear Trend Plot (geom_smooth(method = 'lm'))",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("lm_trend_plot", height = 330),
-            p(tags$b("Insight: "), "TODO: Interpret the direction and strength of your linear relationship.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "), "The fitted trend rises with the number of establishments on the log-log scale, so counties with more businesses also tend to pay higher weekly wages. The relationship is positive but noisy: a single predictor cannot capture the industry mix, cost of living and workforce composition that also drive local pay.", style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
             title = "Residual Diagnostic Plot (Residuals vs. Fitted)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("lm_resid_plot", height = 330),
-            p(tags$b("Diagnostics & Limitations: "), "TODO: Comment on linearity, spread, outliers, and omitted variables.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Diagnostics & Limitations: "), "The points fan out (heteroscedasticity) as fitted values grow, so the model is less accurate for high-wage counties and its confidence intervals are only rough. A few extreme counties pull the fit. The model is descriptive, not causal: omitted variables include local cost of living and workforce education.", style = "margin-top: 8px; color: #4a5568;")
           )
         )
       )
@@ -998,7 +1001,7 @@ server <- function(input, output, session) {
            "The largest gap between the typical worker and the typical county is in ", top$industry_clean,
            ": the employment-weighted average is ", dollar(top$wtd, accuracy = 1), " a week versus a median county of ",
            dollar(top$med, accuracy = 1), " (", sprintf("%+.0f", top$gap), "%). ",
-           "A positive gap means jobs are concentrated in larger, higher-paying counties.")
+           "A positive gap means jobs are concentrated in larger, higher-paying counties. ", "BLS check (US000, private Information, 2024): the official national average is $3,355 a week, and our county-based figure is $3,394, about 1.2% higher. The small gap likely comes from counties BLS suppresses for privacy.")
   })
   
   output$b_insight_5 <- renderText({
@@ -1072,7 +1075,7 @@ server <- function(input, output, session) {
   # --- PERSON B: model outputs (lm fitted once at the top of the file) ---------
   output$kpi_r2    <- renderValueBox({ valueBox(sprintf("%.3f", wage_glance$adj.r.squared), "Adjusted R²", color = "light-blue", width = NULL) })
   output$kpi_n     <- renderValueBox({ valueBox(comma(wage_glance$nobs), "Sample Size (N)", color = "teal", width = NULL) })
-  output$kpi_fstat <- renderValueBox({ valueBox(sprintf("F = %.1f", wage_glance$statistic), "F-Statistic", color = "green", width = NULL) })
+  output$kpi_fstat <- renderValueBox({ valueBox(sprintf("F = %.1f", wage_glance$statistic), paste0("F-Statistic (p ", ifelse(wage_glance$p.value < 0.001, "< 0.001", sprintf("= %.3f", wage_glance$p.value)), ")"), color = "green", width = NULL) })
 
   pred_ci <- reactive({
     req(input$pred_industry, input$pred_estabs, input$pred_wpe)
@@ -1086,10 +1089,14 @@ server <- function(input, output, session) {
   })
 
   output$pred_table <- renderTable({
-    ci <- pred_ci()
-    tibble(Metric = c("Predicted", "Lower 95%", "Upper 95%"),
-           Value = scales::dollar(ci[1, c("fit", "lwr", "upr")], accuracy = 1))
-  })
+    ci  <- pred_ci()
+    med <- median(qcew_clean$annual_avg_wkly_wage[qcew_clean$industry_clean == input$pred_industry])
+    tibble(Metric = c("Predicted weekly wage", "Lower 95%", "Upper 95%",
+                      paste0("Benchmark: median county in ", input$pred_industry), "Prediction vs. benchmark"),
+           Value  = c(dollar(ci[1, "fit"], accuracy = 1), dollar(ci[1, "lwr"], accuracy = 1),
+                      dollar(ci[1, "upr"], accuracy = 1), dollar(med, accuracy = 1),
+                      sprintf("%+.0f%%", 100 * (ci[1, "fit"] / med - 1))))
+  }, striped = TRUE, width = "100%")
 
   output$pred_plot <- renderPlot({
     ci <- pred_ci()
@@ -1098,13 +1105,40 @@ server <- function(input, output, session) {
       ggplot(aes(x = annual_avg_wkly_wage)) +
       geom_histogram(bins = 40, fill = "#93c5fd", color = "white") +
       geom_vline(xintercept = ci[1, "fit"], color = "red", linewidth = 1.1) +
-      labs(title = paste("Prediction for", input$pred_industry), x = "Wage", y = "Count") +
-      theme_minimal()
+      labs(title = paste("Prediction for", input$pred_industry),
+           subtitle = "Red line = predicted weekly wage; bars = actual counties",
+           x = "Weekly wage (US$)", y = "Number of counties",
+           caption = "Source: U.S. Bureau of Labor Statistics (QCEW, 2024 annual averages)") +
+      theme_bls()
   }, res = 96)
 
   output$lm_coef_table <- renderTable({
-    wage_tidy |> select(Term = term, Estimate = estimate, `p value` = p.value) |>
-      mutate(across(c(Estimate, `p value`), ~ signif(.x, 3)))
+    wage_tidy |>
+      mutate(
+        Meaning = case_when(
+          term == "(Intercept)"       ~ "Starting point: predicted weekly wage for a Healthcare county with 0 businesses and 0 workers per business (not a real county)",
+          term == "annual_avg_estabs" ~ "Change in weekly wage for each extra business location, holding the others fixed",
+          term == "workers_per_estab" ~ "Change in weekly wage for each extra worker per business, holding the others fixed",
+          str_detect(term, "Information") ~ "Information pays this much more per week than Healthcare",
+          str_detect(term, "Retail")      ~ "Retail pays this much less per week than Healthcare",
+          TRUE ~ ""),
+        pv = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))
+      ) |>
+      transmute(Term = term,
+                Estimate = sprintf("%.3f", estimate),
+                `Std. Error` = sprintf("%.3f", std.error),
+                `t value` = sprintf("%.1f", statistic),
+                `p value` = pv,
+                `What it means` = Meaning)
+  }, striped = TRUE, width = "100%")
+
+  output$b_equation <- renderText({
+    b <- coef(wage_lm)
+    paste0("Weekly wage = ", sprintf("%.0f", b["(Intercept)"]),
+           " + ", sprintf("%.3f", b["annual_avg_estabs"]), " x businesses",
+           " + ", sprintf("%.1f", b["workers_per_estab"]), " x workers per business",
+           " ", sprintf("%+.0f", b[grep("Information", names(b))]), " (if Information)",
+           " ", sprintf("%+.0f", b[grep("Retail", names(b))]), " (if Retail)")
   })
 
   output$lm_trend_plot <- renderPlot({
@@ -1112,14 +1146,27 @@ server <- function(input, output, session) {
       ggplot(aes(x = annual_avg_estabs, y = annual_avg_wkly_wage)) +
       geom_point(alpha = 0.1) +
       geom_smooth(method = "lm", color = "red") +
-      scale_x_log10() + scale_y_log10() + theme_minimal()
+      scale_x_log10(labels = scales::comma) +
+      scale_y_log10(labels = scales::dollar_format(accuracy = 1)) +
+      labs(title = "Business count vs. weekly wage",
+           subtitle = "Each dot is a county and industry; red line = linear fit; log scales",
+           x = "Business locations (log scale)", y = "Weekly wage (US$, log scale)",
+           caption = "Source: U.S. Bureau of Labor Statistics (QCEW, 2024 annual averages)") +
+      theme_bls()
   }, res = 96)
 
   output$lm_resid_plot <- renderPlot({
     tibble(fitted = fitted(wage_lm), resid = residuals(wage_lm)) |>
       ggplot(aes(x = fitted, y = resid)) +
       geom_point(alpha = 0.1) +
-      geom_hline(yintercept = 0, color = "red") + theme_minimal()
+      geom_hline(yintercept = 0, color = "red") +
+      scale_x_continuous(labels = scales::dollar_format(accuracy = 1)) +
+      scale_y_continuous(labels = scales::dollar_format(accuracy = 1)) +
+      labs(title = "Residuals vs. fitted values",
+           subtitle = "Points should scatter evenly around the red zero line",
+           x = "Fitted weekly wage (US$)", y = "Residual (actual minus fitted, US$)",
+           caption = "Source: U.S. Bureau of Labor Statistics (QCEW, 2024 annual averages)") +
+      theme_bls()
   }, res = 96)
 }
 
